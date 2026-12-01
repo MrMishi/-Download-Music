@@ -365,14 +365,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <PWAInstallButton variant="card" />
           </div>
 
-          <div className="pt-4 border-t border-zinc-200 dark:border-zinc-800 space-y-3 text-sm text-zinc-600 dark:text-zinc-400">
+          <div className="pt-4 border-t border-zinc-200 dark:border-zinc-800 space-y-2.5 text-sm text-zinc-600 dark:text-zinc-400">
             <h3 className="font-semibold text-zinc-900 dark:text-zinc-100">
               Estado del motor de audio del servidor
             </h3>
+            <p className="text-xs font-mono text-zinc-500 dark:text-zinc-400 break-all">
+              Conectado a: {settings.serverUrl.trim() || (typeof window !== 'undefined' ? window.location.origin : 'mismo origen')}
+            </p>
             <p className="leading-relaxed">
               {ytdlpAvailable
-                ? 'Este servidor tiene yt-dlp y ffmpeg activos: descargará los MP3 completos aplicando tus filtros de duración y anti-mix.'
-                : 'En este servidor en la nube no está instalado yt-dlp, por lo que las descargas entregan el MP3 etiquetado con carátula Deezer, letra LRCLIB y muestra oficial. Si ejecutas este proyecto en tu PC o servidor propio con yt-dlp + ffmpeg instalados, descargará las canciones completas automáticamente.'}
+                ? 'Este servidor tiene yt-dlp y ffmpeg activos (YouTube + SoundCloud): descargará los MP3 completos aplicando tus filtros de duración y anti-mix.'
+                : 'En este servidor no está instalado yt-dlp, por lo que las descargas entregan el MP3 etiquetado con carátula Deezer, letra LRCLIB y muestra de 30s. Para canciones completas, entra desde tu servidor Render o pega la URL de tu servidor Docker abajo.'}
             </p>
           </div>
 
@@ -382,7 +385,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 htmlFor="backend-server-url"
                 className="block text-sm font-semibold text-zinc-900 dark:text-zinc-100 mb-1"
               >
-                Servidor backend (opcional para APK)
+                Servidor backend (opcional para APK o vista previa)
               </label>
               <input
                 id="backend-server-url"
@@ -390,7 +393,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 value={settings.serverUrl}
                 onChange={(e) => onUpdateSettings({ serverUrl: e.target.value })}
                 onBlur={(e) => onUpdateSettings({ serverUrl: e.target.value.trim() })}
-                placeholder="https://tu-servidor.com (vacío = predeterminado)"
+                placeholder="https://tu-servidor.onrender.com (vacío = predeterminado)"
                 className="w-full min-h-[44px] px-3.5 py-2 text-xs font-mono rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
               />
             </div>

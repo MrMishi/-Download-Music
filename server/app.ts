@@ -18,17 +18,18 @@ export async function detectBinaries(): Promise<void> {
   if (binariesCheckPromise) return binariesCheckPromise;
   binariesCheckPromise = (async () => {
     try {
-      await execFileAsync('which', ['yt-dlp']);
+      await execFileAsync('yt-dlp', ['--version'], { timeout: 5000 });
       ytdlpAvailable = true;
     } catch {
       ytdlpAvailable = false;
     }
     try {
-      await execFileAsync('which', ['ffmpeg']);
+      await execFileAsync('ffmpeg', ['-version'], { timeout: 5000 });
       ffmpegAvailable = true;
     } catch {
       ffmpegAvailable = false;
     }
+    console.log('[startup] Binarios de audio:', { ytdlpAvailable, ffmpegAvailable });
   })();
   return binariesCheckPromise;
 }
@@ -179,7 +180,7 @@ export function createApiApp() {
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     res.setHeader(
       'Access-Control-Expose-Headers',
-      'X-Audio-Source, X-Lyrics-Found, X-Album-Name, Content-Disposition'
+      'X-Audio-Source, X-Audio-Fallback-Reason, X-Lyrics-Found, X-Album-Name, Content-Disposition'
     );
     if (req.method === 'OPTIONS') {
       res.sendStatus(204);
@@ -452,82 +453,157 @@ Reglas estrictas:
         resolvedLyrics = await fetchLrclibLyrics(artist, title);
       }
 
+      let fallbackReason = '';
+
       if (ytdlpAvailable && ffmpegAvailable) {
-        try {
-          tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ongaku-'));
-          const searchTerm = `ytsearch3:${artist} - ${title} ${extraHint}`.trim();
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ongaku-'));
+        const forbiddenList = forbiddenWords
+          .split(',')
+          .map((w) => w.trim().toLowerCase())
+          .filter(Boolean);
+
+        type SearchEntry = {
+          id?: string;
+          url?: string;
+          webpage_url?: string;
+          title?: string;
+          duration?: number;
+        };
+
+        const searchSource = async (
+          searchTerm: string,
+          extraArgs: string[]
+        ): Promise<SearchEntry[]> => {
           const { stdout } = await execFileAsync(
             'yt-dlp',
-            ['--dump-json', '--no-playlist', '--no-warnings', searchTerm],
-            { timeout: 20000 }
+            ['--flat-playlist', '--dump-json', '--no-warnings', ...extraArgs, searchTerm],
+            { timeout: 18000 }
           );
-
-          const forbiddenList = forbiddenWords
-            .split(',')
-            .map((w) => w.trim().toLowerCase())
-            .filter(Boolean);
-
-          const entries = stdout
+          return stdout
             .trim()
             .split('\n')
             .map((line) => {
               try {
-                return JSON.parse(line) as {
-                  id?: string;
-                  url?: string;
-                  webpage_url?: string;
-                  title?: string;
-                  duration?: number;
-                };
+                return JSON.parse(line) as SearchEntry;
               } catch {
                 return null;
               }
             })
-            .filter(Boolean);
+            .filter((entry): entry is SearchEntry => {
+              if (!entry) return false;
+              const dur = Number(entry.duration) || 0;
+              if (dur > 0 && (dur < minDurationSec || dur > maxDurationSec)) return false;
+              const tLower = (entry.title || '').toLowerCase();
+              if (forbiddenList.some((word) => tLower.includes(word))) return false;
+              return true;
+            });
+        };
 
-          const validEntry = entries.find((entry) => {
-            if (!entry) return false;
-            const dur = Number(entry.duration) || 0;
-            if (dur > 0 && (dur < minDurationSec || dur > maxDurationSec)) return false;
-            const tLower = (entry.title || '').toLowerCase();
-            if (forbiddenList.some((word) => tLower.includes(word))) return false;
-            return true;
-          });
-
-          if (validEntry) {
-            const videoUrl =
-              validEntry.webpage_url ||
-              validEntry.url ||
-              (validEntry.id ? `https://www.youtube.com/watch?v=${validEntry.id}` : '');
-            if (videoUrl) {
-              const outTemplate = path.join(tempDir, 'track.%(ext)s');
-              const outMp3 = path.join(tempDir, 'track.mp3');
-              await execFileAsync(
-                'yt-dlp',
-                [
-                  '-f',
-                  'bestaudio/best',
-                  '--no-playlist',
-                  '-x',
-                  '--audio-format',
-                  'mp3',
-                  '--audio-quality',
-                  `${audioQuality}K`,
-                  '-o',
-                  outTemplate,
-                  videoUrl,
-                ],
-                { timeout: 45000 }
-              );
-              if (fs.existsSync(outMp3)) {
-                audioBuffer = fs.readFileSync(outMp3);
-                audioSource = 'yt-dlp';
-              }
+        const downloadFromUrl = async (
+          targetUrl: string,
+          extraArgs: string[]
+        ): Promise<Buffer | null> => {
+          for (const f of fs.readdirSync(tempDir)) {
+            if (f.startsWith('track.')) {
+              fs.rmSync(path.join(tempDir, f), { force: true });
             }
           }
-        } catch {
-          // Fallback cleanly to Deezer audio if yt-dlp is unavailable or blocked
+          const outTemplate = path.join(tempDir, 'track.%(ext)s');
+          const outMp3 = path.join(tempDir, 'track.mp3');
+          await execFileAsync(
+            'yt-dlp',
+            [
+              '-f',
+              'bestaudio/best',
+              '--no-playlist',
+              '--no-warnings',
+              '--socket-timeout',
+              '15',
+              '-x',
+              '--audio-format',
+              'mp3',
+              '--audio-quality',
+              `${audioQuality}K`,
+              ...extraArgs,
+              '-o',
+              outTemplate,
+              targetUrl,
+            ],
+            { timeout: 75000 }
+          );
+          if (fs.existsSync(outMp3) && fs.statSync(outMp3).size > 0) {
+            return fs.readFileSync(outMp3);
+          }
+          return null;
+        };
+
+        let youtubeBlocked = false;
+
+        // 1. YouTube con clientes alternativos y metadata rápida (--flat-playlist)
+        try {
+          const ytQuery = `ytsearch5:${artist} - ${title} ${extraHint}`.trim();
+          const ytArgs = ['--extractor-args', 'youtube:player_client=android_vr,tv,web_safari'];
+          const ytEntries = await searchSource(ytQuery, []);
+          for (const entry of ytEntries.slice(0, 2)) {
+            const videoUrl =
+              entry.webpage_url ||
+              entry.url ||
+              (entry.id ? `https://www.youtube.com/watch?v=${entry.id}` : '');
+            if (!videoUrl) continue;
+            try {
+              const buf = await downloadFromUrl(videoUrl, ytArgs);
+              if (buf) {
+                audioBuffer = buf;
+                audioSource = 'yt-dlp';
+                console.log(`[yt-dlp][YouTube] OK: ${artist} - ${title} (${Math.round(buf.length / 1024)} KB)`);
+                break;
+              }
+            } catch (dlErr) {
+              const msg = dlErr instanceof Error ? dlErr.message : String(dlErr);
+              if (/bot|sign in|confirm|403/i.test(msg)) youtubeBlocked = true;
+              console.warn(`[yt-dlp][YouTube] Falló descarga (${artist} - ${title}):`, msg.slice(0, 220));
+            }
+          }
+        } catch (ytErr) {
+          const msg = ytErr instanceof Error ? ytErr.message : String(ytErr);
+          if (/bot|sign in|confirm|403/i.test(msg)) youtubeBlocked = true;
+          console.warn(`[yt-dlp][YouTube] Falló búsqueda (${artist} - ${title}):`, msg.slice(0, 220));
         }
+
+        // 2. Respaldo en SoundCloud (muy estable en IPs de servidores cloud/Render)
+        if (!audioBuffer) {
+          try {
+            const scQuery = `scsearch8:${artist} - ${title}`.trim();
+            const scEntries = await searchSource(scQuery, []);
+            for (const entry of scEntries.slice(0, 3)) {
+              const scUrl = entry.webpage_url || entry.url || '';
+              if (!scUrl) continue;
+              try {
+                const buf = await downloadFromUrl(scUrl, []);
+                if (buf) {
+                  audioBuffer = buf;
+                  audioSource = 'yt-dlp';
+                  console.log(`[yt-dlp][SoundCloud] OK: ${artist} - ${title} (${Math.round(buf.length / 1024)} KB)`);
+                  break;
+                }
+              } catch (scDlErr) {
+                const msg = scDlErr instanceof Error ? scDlErr.message : String(scDlErr);
+                console.warn(`[yt-dlp][SoundCloud] Falló descarga (${artist} - ${title}):`, msg.slice(0, 220));
+              }
+            }
+          } catch (scErr) {
+            const msg = scErr instanceof Error ? scErr.message : String(scErr);
+            console.warn(`[yt-dlp][SoundCloud] Falló búsqueda (${artist} - ${title}):`, msg.slice(0, 220));
+          }
+        }
+
+        if (!audioBuffer) {
+          fallbackReason = youtubeBlocked
+            ? 'bloqueo-ip-youtube-y-sin-alternativa'
+            : 'fuentes-completas-sin-coincidencia';
+        }
+      } else {
+        fallbackReason = 'servidor-sin-ytdlp';
       }
 
       if (!audioBuffer && resolvedPreviewUrl) {
@@ -593,6 +669,9 @@ Reglas estrictas:
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safeFileName)}`);
       res.setHeader('X-Audio-Source', audioSource);
+      if (audioSource === 'deezer-preview' && fallbackReason) {
+        res.setHeader('X-Audio-Fallback-Reason', encodeURIComponent(fallbackReason));
+      }
       res.setHeader('X-Lyrics-Found', includeLyrics && resolvedLyrics ? 'true' : 'false');
       res.setHeader('X-Album-Name', encodeURIComponent(resolvedAlbum || 'Singles'));
       res.send(taggedBuffer);

@@ -299,6 +299,7 @@ export default function App() {
         );
 
         const audioSource = (resp.headers.get('X-Audio-Source') as 'yt-dlp' | 'deezer-preview') || 'deezer-preview';
+        const fallbackReason = decodeURIComponent(resp.headers.get('X-Audio-Fallback-Reason') || '');
         const lyricsFound = resp.headers.get('X-Lyrics-Found') === 'true';
         const blob = await resp.blob();
         if (signal?.aborted) {
@@ -326,6 +327,17 @@ export default function App() {
           savedToFolder = true;
         }
 
+        let previewNote = 'Muestra oficial 30s con ID3';
+        if (audioSource === 'deezer-preview') {
+          if (fallbackReason === 'servidor-sin-ytdlp') {
+            previewNote = 'Muestra 30s (este servidor no tiene yt-dlp)';
+          } else if (fallbackReason === 'bloqueo-ip-youtube-y-sin-alternativa') {
+            previewNote = 'Muestra 30s (YouTube bloqueó el servidor y SoundCloud sin resultado)';
+          } else if (fallbackReason === 'fuentes-completas-sin-coincidencia') {
+            previewNote = 'Muestra 30s (sin pista completa válida en YouTube/SoundCloud)';
+          }
+        }
+
         setQueue((prev) =>
           prev.map((q) =>
             q.id === track.id
@@ -339,7 +351,7 @@ export default function App() {
                   savedToFolder,
                   statusNote:
                     audioSource === 'deezer-preview'
-                      ? 'Muestra oficial 30s con ID3'
+                      ? previewNote
                       : 'Audio completo con ID3',
                 }
               : q
