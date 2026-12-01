@@ -1,0 +1,6 @@
+{
+  "name": "Sonora",
+  "description": "Curador musical con IA, gestor de descargas MP3, carátulas, letras sincronizadas y biblioteca organizada.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
