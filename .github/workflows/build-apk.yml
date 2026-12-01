@@ -41,11 +41,12 @@ jobs:
 
       - name: Compilar aplicación web
         env:
-          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://ais-pre-ox4dvg6s4zfy3evbselkib-784397348712.us-west2.run.app' }}
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://download-music-51u4.onrender.com' }}
         run: npm run build
 
       - name: Preparar proyecto Android (Capacitor)
         run: |
+          rm -f capacitor.config.ts
           if [ ! -d "android" ]; then
             npx cap add android
           fi
