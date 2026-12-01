@@ -49,7 +49,7 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [/^\/api\//],
         },
         devOptions: {
-          enabled: true,
+          enabled: process.env.DISABLE_HMR !== 'true',
           type: 'module',
         },
       }),

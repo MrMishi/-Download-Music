@@ -11,6 +11,8 @@ import {
   Loader2,
   Pause,
   Play,
+  RotateCcw,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -21,9 +23,12 @@ import { AlbumCover } from './AlbumCover';
 interface QueueViewProps {
   queue: QueuedTrack[];
   directoryName: string | null;
+  isQueueRunning: boolean;
   onPickDirectory: () => void;
   onSaveAllToDirectory: () => Promise<void>;
   onExportZip: () => Promise<void>;
+  onCancelQueue: () => void;
+  onRetryFailed: () => void;
   onRemoveTrack: (id: string) => void;
   onClearCompleted: () => void;
   onRetryTrack: (id: string) => void;
@@ -34,9 +39,12 @@ interface QueueViewProps {
 export const QueueView: React.FC<QueueViewProps> = ({
   queue,
   directoryName,
+  isQueueRunning,
   onPickDirectory,
   onSaveAllToDirectory,
   onExportZip,
+  onCancelQueue,
+  onRetryFailed,
   onRemoveTrack,
   onClearCompleted,
   onRetryTrack,
@@ -46,8 +54,10 @@ export const QueueView: React.FC<QueueViewProps> = ({
   const [lyricsModalTrack, setLyricsModalTrack] = useState<QueuedTrack | null>(null);
   const [savingFolder, setSavingFolder] = useState(false);
   const [exportingZip, setExportingZip] = useState(false);
+  const [downloadingBatch, setDownloadingBatch] = useState(false);
 
   const readyTracks = queue.filter((t) => t.status === 'done' && t.blob);
+  const failedTracks = queue.filter((t) => t.status === 'error');
   const processingCount = queue.filter(
     (t) => t.status === 'pending' || t.status === 'fetching_audio' || t.status === 'tagging_id3' || t.status === 'saving'
   ).length;
@@ -67,6 +77,20 @@ export const QueueView: React.FC<QueueViewProps> = ({
       await onExportZip();
     } finally {
       setExportingZip(false);
+    }
+  };
+
+  const handleDownloadAllIndividual = async () => {
+    if (readyTracks.length === 0 || downloadingBatch) return;
+    setDownloadingBatch(true);
+    try {
+      for (const track of readyTracks) {
+        if (!track.blob) continue;
+        triggerSingleDownload(track.blob, track.fileName);
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    } finally {
+      setDownloadingBatch(false);
     }
   };
 
@@ -119,6 +143,12 @@ export const QueueView: React.FC<QueueViewProps> = ({
             <span>{track.statusNote || 'Error al procesar'}</span>
           </span>
         );
+      case 'skipped':
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
+            <span>{track.statusNote || 'Cancelada'}</span>
+          </span>
+        );
       default:
         return null;
     }
@@ -138,6 +168,28 @@ export const QueueView: React.FC<QueueViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {(isQueueRunning || processingCount > 0) && (
+              <button
+                type="button"
+                onClick={onCancelQueue}
+                className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-xl border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-950/70 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Square className="w-3.5 h-3.5 fill-current shrink-0" />
+                <span>Detener cola</span>
+              </button>
+            )}
+
+            {failedTracks.length > 0 && !isQueueRunning && (
+              <button
+                type="button"
+                onClick={onRetryFailed}
+                className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/70 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4 shrink-0" />
+                <span>Reintentar fallidas ({failedTracks.length})</span>
+              </button>
+            )}
+
             {!directoryName ? (
               <button
                 type="button"
@@ -160,6 +212,22 @@ export const QueueView: React.FC<QueueViewProps> = ({
                   <FolderCheck className="w-4 h-4 shrink-0" />
                 )}
                 <span>Guardar en {directoryName}</span>
+              </button>
+            )}
+
+            {readyTracks.length > 1 && (
+              <button
+                type="button"
+                disabled={downloadingBatch}
+                onClick={handleDownloadAllIndividual}
+                className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-xl border border-zinc-300 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {downloadingBatch ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                ) : (
+                  <Download className="w-4 h-4 shrink-0" />
+                )}
+                <span>Descargar MP3s</span>
               </button>
             )}
 
@@ -278,7 +346,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
                       </button>
                     )}
 
-                    {track.status === 'error' && (
+                    {(track.status === 'error' || track.status === 'skipped') && (
                       <button
                         type="button"
                         onClick={() => onRetryTrack(track.id)}

@@ -18,6 +18,7 @@ import { SettingsView } from './components/SettingsView';
 import {
   AppSettings,
   CurationMode,
+  DiscoverState,
   HistoryEntry,
   QueuedTrack,
   TrackCandidate,
@@ -42,6 +43,19 @@ type ActiveTab = 'discover' | 'queue' | 'library' | 'settings';
 
 const SETTINGS_STORAGE_KEY = 'sonora_settings_v1';
 const HISTORY_STORAGE_KEY = 'sonora_history_v1';
+
+const INITIAL_DISCOVER_STATE: DiscoverState = {
+  mode: 'genre',
+  query: '',
+  extraHint: '',
+  focus: '',
+  count: 12,
+  loading: false,
+  error: null,
+  candidates: [],
+  lastCuratedMode: 'genre',
+  lastGenreLabel: undefined,
+};
 
 function loadInitialSettings(): AppSettings {
   try {
@@ -72,11 +86,16 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('discover');
   const [settings, setSettings] = useState<AppSettings>(loadInitialSettings);
   const [history, setHistory] = useState<HistoryEntry[]>(loadInitialHistory);
+  const [discoverState, setDiscoverState] = useState<DiscoverState>(INITIAL_DISCOVER_STATE);
   const [queue, setQueue] = useState<QueuedTrack[]>([]);
+  const [isQueueRunning, setIsQueueRunning] = useState(false);
   const [directoryHandle, setDirectoryHandle] = useState<FileSystemDirectoryHandle | null>(null);
   const [nativeStoragePermission, setNativeStoragePermission] = useState<'granted' | 'denied' | 'prompt'>('prompt');
   const [ytdlpAvailable, setYtdlpAvailable] = useState(false);
   const [folderFeedback, setFolderFeedback] = useState<string | null>(null);
+
+  const cancelQueueRef = useRef(false);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   // Audio player state
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -137,6 +156,65 @@ export default function App() {
     setSettings((prev) => ({ ...prev, ...partial }));
   }, []);
 
+  const updateDiscover = useCallback((partial: Partial<DiscoverState>) => {
+    setDiscoverState((prev) => ({ ...prev, ...partial }));
+  }, []);
+
+  const handleCurate = async () => {
+    const trimmed = discoverState.query.trim();
+    if (!trimmed) {
+      updateDiscover({ error: 'Escribe un género, cantante o canción para comenzar.' });
+      return;
+    }
+
+    const { mode, extraHint, focus, count } = discoverState;
+    updateDiscover({ loading: true, error: null });
+
+    try {
+      const resp = await fetch(resolveApiUrl('/api/curate', settings.serverUrl), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode,
+          query: trimmed,
+          extraHint: extraHint.trim(),
+          focus: focus.trim(),
+          count,
+          avoidKeys: settings.avoidDuplicates ? Array.from(historyKeys) : [],
+          includeLyrics: settings.includeLyrics,
+        }),
+      });
+
+      const rawBody = await resp.text();
+      let data: { tracks?: TrackCandidate[]; error?: string } = {};
+      try {
+        data = JSON.parse(rawBody) as { tracks?: TrackCandidate[]; error?: string };
+      } catch {
+        throw new Error(
+          resp.ok
+            ? 'El servidor respondió en un formato inesperado.'
+            : `Error del servidor (${resp.status}). Verifica la URL del backend o su configuración.`
+        );
+      }
+
+      if (!resp.ok) {
+        throw new Error(data.error || 'No se pudo generar el repertorio.');
+      }
+
+      updateDiscover({
+        candidates: data.tracks || [],
+        lastCuratedMode: mode,
+        lastGenreLabel: mode === 'genre' ? trimmed : undefined,
+        loading: false,
+      });
+    } catch (err) {
+      updateDiscover({
+        error: err instanceof Error ? err.message : 'Error de conexión con el servidor.',
+        loading: false,
+      });
+    }
+  };
+
   const toggleQuickTheme = () => {
     const isDarkNow = document.documentElement.classList.contains('dark');
     updateSettings({ theme: isDarkNow ? 'light' : 'dark' });
@@ -179,7 +257,12 @@ export default function App() {
   };
 
   const processSingleTrack = useCallback(
-    async (track: QueuedTrack, currentSettings: AppSettings, currentDir: FileSystemDirectoryHandle | null) => {
+    async (
+      track: QueuedTrack,
+      currentSettings: AppSettings,
+      currentDir: FileSystemDirectoryHandle | null,
+      signal?: AbortSignal
+    ) => {
       setQueue((prev) =>
         prev.map((q) => (q.id === track.id ? { ...q, status: 'fetching_audio', statusNote: undefined } : q))
       );
@@ -188,6 +271,7 @@ export default function App() {
         const resp = await fetch(resolveApiUrl('/api/track/prepare', currentSettings.serverUrl), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal,
           body: JSON.stringify({
             artist: track.artistClean,
             title: track.titleClean,
@@ -217,6 +301,9 @@ export default function App() {
         const audioSource = (resp.headers.get('X-Audio-Source') as 'yt-dlp' | 'deezer-preview') || 'deezer-preview';
         const lyricsFound = resp.headers.get('X-Lyrics-Found') === 'true';
         const blob = await resp.blob();
+        if (signal?.aborted) {
+          throw new DOMException('Cancelada', 'AbortError');
+        }
         const blobUrl = URL.createObjectURL(blob);
 
         let savedToFolder = false;
@@ -288,6 +375,14 @@ export default function App() {
           return next;
         });
       } catch (err) {
+        if ((err as Error)?.name === 'AbortError' || signal?.aborted) {
+          setQueue((prev) =>
+            prev.map((q) =>
+              q.id === track.id ? { ...q, status: 'skipped', statusNote: 'Cancelada' } : q
+            )
+          );
+          return;
+        }
         const message = err instanceof Error ? err.message : 'Error procesando MP3.';
         setQueue((prev) =>
           prev.map((q) =>
@@ -298,6 +393,39 @@ export default function App() {
     },
     []
   );
+
+  const runQueueBatch = async (itemsToRun: QueuedTrack[]) => {
+    if (itemsToRun.length === 0) return;
+    cancelQueueRef.current = false;
+    setIsQueueRunning(true);
+    try {
+      for (const item of itemsToRun) {
+        if (cancelQueueRef.current) break;
+        const controller = new AbortController();
+        activeAbortRef.current = controller;
+        await processSingleTrack(item, settings, directoryHandle, controller.signal);
+      }
+    } finally {
+      activeAbortRef.current = null;
+      setIsQueueRunning(false);
+    }
+  };
+
+  const handleCancelQueue = () => {
+    cancelQueueRef.current = true;
+    activeAbortRef.current?.abort();
+    setQueue((prev) =>
+      prev.map((q) =>
+        q.status === 'pending' ||
+        q.status === 'fetching_audio' ||
+        q.status === 'tagging_id3' ||
+        q.status === 'saving'
+          ? { ...q, status: 'skipped', statusNote: 'Cancelada' }
+          : q
+      )
+    );
+    setIsQueueRunning(false);
+  };
 
   const handleQueueTracks = async (
     candidates: TrackCandidate[],
@@ -322,10 +450,7 @@ export default function App() {
 
     setQueue((prev) => [...newItems, ...prev]);
     setActiveTab('queue');
-
-    for (const item of newItems) {
-      await processSingleTrack(item, settings, directoryHandle);
-    }
+    await runQueueBatch(newItems);
   };
 
   const handleRetryTrack = (id: string) => {
@@ -336,6 +461,15 @@ export default function App() {
       URL.revokeObjectURL(target.blobUrl);
     }
     processSingleTrack(target, settings, directoryHandle);
+  };
+
+  const handleRetryFailed = async () => {
+    const failed = queue.filter((t) => t.status === 'error');
+    if (failed.length === 0) return;
+    setQueue((prev) =>
+      prev.map((q) => (q.status === 'error' ? { ...q, status: 'pending', statusNote: undefined } : q))
+    );
+    await runQueueBatch(failed);
   };
 
   const handleRemoveTrack = (id: string) => {
@@ -574,6 +708,9 @@ export default function App() {
 
         {activeTab === 'discover' && (
           <DiscoverView
+            discoverState={discoverState}
+            onUpdateDiscover={updateDiscover}
+            onCurate={handleCurate}
             settings={settings}
             onUpdateSettings={updateSettings}
             historyKeys={historyKeys}
@@ -587,6 +724,7 @@ export default function App() {
                 artist: track.artistClean,
               })
             }
+            ytdlpAvailable={ytdlpAvailable}
           />
         )}
 
@@ -594,9 +732,12 @@ export default function App() {
           <QueueView
             queue={queue}
             directoryName={directoryHandle?.name || null}
+            isQueueRunning={isQueueRunning}
             onPickDirectory={handlePickDirectory}
             onSaveAllToDirectory={handleSaveAllToDirectory}
             onExportZip={handleExportZip}
+            onCancelQueue={handleCancelQueue}
+            onRetryFailed={handleRetryFailed}
             onRemoveTrack={handleRemoveTrack}
             onClearCompleted={handleClearCompleted}
             onRetryTrack={handleRetryTrack}

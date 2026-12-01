@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   Check,
   Disc3,
@@ -12,11 +12,14 @@ import {
   Sparkles,
   User,
 } from 'lucide-react';
-import { AppSettings, CurationMode, TrackCandidate } from '../types/music';
-import { formatearDuracion, resolveApiUrl } from '../utils/musicHelpers';
+import { AppSettings, CurationMode, DiscoverState, TrackCandidate } from '../types/music';
+import { formatearDuracion } from '../utils/musicHelpers';
 import { AlbumCover } from './AlbumCover';
 
 interface DiscoverViewProps {
+  discoverState: DiscoverState;
+  onUpdateDiscover: (partial: Partial<DiscoverState>) => void;
+  onCurate: () => Promise<void>;
   settings: AppSettings;
   onUpdateSettings: (partial: Partial<AppSettings>) => void;
   historyKeys: Set<string>;
@@ -29,6 +32,7 @@ interface DiscoverViewProps {
   ) => void;
   playingPreviewUrl: string | null;
   onTogglePreview: (track: TrackCandidate) => void;
+  ytdlpAvailable: boolean;
 }
 
 const GENRE_PRESETS = [
@@ -48,6 +52,9 @@ const FOCUS_PRESETS = [
 ];
 
 export const DiscoverView: React.FC<DiscoverViewProps> = ({
+  discoverState,
+  onUpdateDiscover,
+  onCurate,
   settings,
   onUpdateSettings,
   historyKeys,
@@ -56,83 +63,41 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
   onQueueTracks,
   playingPreviewUrl,
   onTogglePreview,
+  ytdlpAvailable,
 }) => {
-  const [mode, setMode] = useState<CurationMode>('genre');
-  const [query, setQuery] = useState('');
-  const [extraHint, setExtraHint] = useState('');
-  const [focus, setFocus] = useState('');
-  const [count, setCount] = useState(12);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [candidates, setCandidates] = useState<TrackCandidate[]>([]);
-  const [lastCuratedMode, setLastCuratedMode] = useState<CurationMode>('genre');
-  const [lastGenreLabel, setLastGenreLabel] = useState<string | undefined>(undefined);
+  const {
+    mode,
+    query,
+    extraHint,
+    focus,
+    count,
+    loading,
+    error,
+    candidates,
+    lastCuratedMode,
+    lastGenreLabel,
+  } = discoverState;
 
   const handleCurate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!query.trim()) {
-      setError('Escribe un género, cantante o canción para comenzar.');
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-
-    try {
-      const resp = await fetch(resolveApiUrl('/api/curate', settings.serverUrl), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode,
-          query: query.trim(),
-          extraHint: extraHint.trim(),
-          focus: focus.trim(),
-          count,
-          avoidKeys: settings.avoidDuplicates ? Array.from(historyKeys) : [],
-          includeLyrics: settings.includeLyrics,
-        }),
-      });
-
-      const rawBody = await resp.text();
-      let data: { tracks?: TrackCandidate[]; error?: string } = {};
-      try {
-        data = JSON.parse(rawBody) as { tracks?: TrackCandidate[]; error?: string };
-      } catch {
-        throw new Error(
-          resp.ok
-            ? 'El servidor respondió en un formato inesperado.'
-            : `Error del servidor (${resp.status}). Verifica la URL del backend o su configuración.`
-        );
-      }
-
-      if (!resp.ok) {
-        throw new Error(data.error || 'No se pudo generar el repertorio.');
-      }
-
-      const list = data.tracks || [];
-      setCandidates(list);
-      setLastCuratedMode(mode);
-      setLastGenreLabel(mode === 'genre' ? query.trim() : undefined);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Error de conexión con el servidor.');
-    } finally {
-      setLoading(false);
-    }
+    await onCurate();
   };
 
   const toggleSelect = (id: string) => {
-    setCandidates((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, selected: !item.selected } : item))
-    );
+    onUpdateDiscover({
+      candidates: candidates.map((item) =>
+        item.id === id ? { ...item, selected: !item.selected } : item
+      ),
+    });
   };
 
   const toggleAll = (select: boolean) => {
-    setCandidates((prev) =>
-      prev.map((item) => ({
+    onUpdateDiscover({
+      candidates: candidates.map((item) => ({
         ...item,
         selected: item.isDuplicate && settings.avoidDuplicates ? false : select,
-      }))
-    );
+      })),
+    });
   };
 
   const selectedTracks = candidates.filter((c) => c.selected);
@@ -167,10 +132,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
             type="button"
             role="tab"
             aria-selected={mode === 'genre'}
-            onClick={() => {
-              setMode('genre');
-              setError(null);
-            }}
+            onClick={() => onUpdateDiscover({ mode: 'genre', error: null })}
             className={`min-h-[44px] flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               mode === 'genre'
                 ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-sm'
@@ -184,10 +146,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
             type="button"
             role="tab"
             aria-selected={mode === 'artist'}
-            onClick={() => {
-              setMode('artist');
-              setError(null);
-            }}
+            onClick={() => onUpdateDiscover({ mode: 'artist', error: null })}
             className={`min-h-[44px] flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               mode === 'artist'
                 ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-sm'
@@ -201,10 +160,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
             type="button"
             role="tab"
             aria-selected={mode === 'single'}
-            onClick={() => {
-              setMode('single');
-              setError(null);
-            }}
+            onClick={() => onUpdateDiscover({ mode: 'single', error: null })}
             className={`min-h-[44px] flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               mode === 'single'
                 ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-sm'
@@ -235,7 +191,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
                 id="music-query"
                 type="text"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(e) => onUpdateDiscover({ query: e.target.value })}
                 placeholder={
                   mode === 'genre'
                     ? 'Ej. Rancheras, Vallenato, Salsa...'
@@ -253,7 +209,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
                   <button
                     key={preset}
                     type="button"
-                    onClick={() => setQuery(preset)}
+                    onClick={() => onUpdateDiscover({ query: preset })}
                     className={`min-h-[36px] px-3 py-1 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       query.toLowerCase() === preset.toLowerCase()
                         ? 'border-teal-600 bg-teal-600/10 text-teal-800 dark:text-teal-300'
@@ -280,7 +236,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
                 id="artist-hint"
                 type="text"
                 value={extraHint}
-                onChange={(e) => setExtraHint(e.target.value)}
+                onChange={(e) => onUpdateDiscover({ extraHint: e.target.value })}
                 placeholder="Ej. salsa bailable Venezuela, música llanera"
                 className="w-full min-h-[44px] px-3.5 py-2.5 text-sm rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-teal-600"
               />
@@ -301,7 +257,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
                   id="curation-focus"
                   value={FOCUS_PRESETS.some((f) => f.value === focus) ? focus : 'custom'}
                   onChange={(e) => {
-                    if (e.target.value !== 'custom') setFocus(e.target.value);
+                    if (e.target.value !== 'custom') onUpdateDiscover({ focus: e.target.value });
                   }}
                   className="w-full min-h-[44px] px-3.5 py-2.5 text-sm rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
                 >
@@ -315,7 +271,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
                 <input
                   type="text"
                   value={focus}
-                  onChange={(e) => setFocus(e.target.value)}
+                  onChange={(e) => onUpdateDiscover({ focus: e.target.value })}
                   placeholder="O escribe un enfoque propio (opcional)"
                   className="mt-2 w-full min-h-[44px] px-3.5 py-2 text-sm rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-teal-600"
                 />
@@ -340,7 +296,7 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
                   max={50}
                   step={1}
                   value={count}
-                  onChange={(e) => setCount(Number(e.target.value))}
+                  onChange={(e) => onUpdateDiscover({ count: Number(e.target.value) })}
                   className="w-full accent-teal-700 dark:accent-teal-500 cursor-pointer h-2"
                 />
                 <div className="flex justify-between text-xs text-zinc-500 dark:text-zinc-400 font-mono mt-1">
@@ -539,6 +495,14 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
                         )}
                         <span aria-hidden="true"> · </span>
                         <span>{track.hasLyrics ? 'Con letra' : 'Sin letra'}</span>
+                        {!track.previewUrl && !ytdlpAvailable && (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span className="text-amber-600 dark:text-amber-400 font-medium">
+                              Sin muestra (requiere yt-dlp)
+                            </span>
+                          </>
+                        )}
                         {track.isDuplicate && (
                           <>
                             <span aria-hidden="true"> · </span>

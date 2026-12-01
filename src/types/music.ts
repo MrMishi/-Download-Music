@@ -69,3 +69,17 @@ export interface HistoryEntry {
   addedAt: string;
   hasLyrics?: boolean;
 }
+
+export interface DiscoverState {
+  mode: CurationMode;
+  query: string;
+  extraHint: string;
+  focus: string;
+  count: number;
+  loading: boolean;
+  error: string | null;
+  candidates: TrackCandidate[];
+  lastCuratedMode: CurationMode;
+  lastGenreLabel?: string;
+}
+
