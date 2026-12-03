@@ -303,33 +303,65 @@ Reglas estrictas:
 - No repitas estas canciones ya registradas: ${JSON.stringify(artistAvoid)}.`;
         }
 
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  artista_principal: {
-                    type: Type.STRING,
-                    description: 'Nombre estándar del cantante o agrupación principal sin invitados.',
-                  },
-                  titulo: {
-                    type: Type.STRING,
-                    description: 'Nombre limpio de la canción individual.',
-                  },
+        const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+        const requestConfig = {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                artista_principal: {
+                  type: Type.STRING,
+                  description: 'Nombre estándar del cantante o agrupación principal sin invitados.',
                 },
-                required: ['artista_principal', 'titulo'],
+                titulo: {
+                  type: Type.STRING,
+                  description: 'Nombre limpio de la canción individual.',
+                },
               },
+              required: ['artista_principal', 'titulo'],
             },
           },
-        });
+        };
 
-        const rawText = (response.text ?? '[]').trim();
-        const parsed = JSON.parse(rawText) as Array<{ artista_principal?: string; titulo?: string }>;
+        let responseText = '';
+        let lastError: unknown = null;
+
+        for (const model of modelsToTry) {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const response = await ai.models.generateContent({
+                model,
+                contents: prompt,
+                config: requestConfig,
+              });
+              responseText = (response.text ?? '[]').trim();
+              if (responseText) break;
+            } catch (err) {
+              lastError = err;
+              const rawMsg = err instanceof Error ? err.message : String(err);
+              const isTransient = /429|503|500|UNAVAILABLE|RESOURCE_EXHAUSTED|overloaded|timeout/i.test(rawMsg);
+              const isLocationOrKey = /location is not supported|API_KEY_INVALID|PERMISSION_DENIED|API key not valid/i.test(rawMsg);
+              console.warn(`[gemini][${model}][intento ${attempt + 1}]`, rawMsg.slice(0, 260));
+              if (isLocationOrKey) break;
+              if (isTransient && attempt === 0) {
+                await new Promise((r) => setTimeout(r, 900));
+                continue;
+              }
+              break;
+            }
+          }
+          if (responseText) break;
+        }
+
+        if (!responseText) {
+          throw lastError instanceof Error
+            ? lastError
+            : new Error('La API de Gemini no respondió.');
+        }
+
+        const parsed = JSON.parse(responseText) as Array<{ artista_principal?: string; titulo?: string }>;
         if (!Array.isArray(parsed)) {
           throw new Error('La respuesta de Gemini no tuvo el formato esperado.');
         }
@@ -376,9 +408,35 @@ Reglas estrictas:
 
       res.json({ tracks: enriched });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Error al curar la lista de canciones.';
+      const rawMessage = err instanceof Error ? err.message : 'Error al curar la lista de canciones.';
       console.error('Error in /api/curate:', err);
-      res.status(500).json({ error: message });
+
+      let statusCode = 500;
+      let friendlyMessage = rawMessage;
+
+      if (/location is not supported/i.test(rawMessage)) {
+        statusCode = 400;
+        friendlyMessage =
+          'Google Gemini rechazó la ubicación del servidor ("User location is not supported"). Asegúrate de que tu servicio en Render esté en una región de EE. UU. (Oregon, Ohio o Virginia) y no en Europa ni ejecutándose desde un país restringido.';
+      } else if (/API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(rawMessage)) {
+        statusCode = 403;
+        friendlyMessage =
+          'La clave GEMINI_API_KEY fue rechazada o no tiene permisos para Gemini API. Verifica la variable de entorno en tu servidor.';
+      } else if (/429|RESOURCE_EXHAUSTED|quota/i.test(rawMessage)) {
+        statusCode = 429;
+        friendlyMessage =
+          'Se alcanzó el límite temporal de solicitudes de Gemini API (429). Espera unos segundos o usa "Canción individual" mientras se restablece la cuota.';
+      } else if (/503|UNAVAILABLE|high demand/i.test(rawMessage)) {
+        statusCode = 503;
+        friendlyMessage =
+          'El modelo de Gemini está temporalmente saturado (503). Se intentó con el modelo de respaldo sin éxito; vuelve a intentar en unos segundos o usa "Canción individual".';
+      } else if (/NOT_FOUND|404/i.test(rawMessage)) {
+        statusCode = 404;
+        friendlyMessage =
+          'El modelo configurado no está disponible para tu clave/región en Gemini API (404).';
+      }
+
+      res.status(statusCode).json({ error: friendlyMessage });
     }
   });
 
